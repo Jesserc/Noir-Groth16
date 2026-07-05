@@ -14,6 +14,9 @@ use acir::{
 };
 use acvm::pwg::{ACVMStatus, OpcodeResolutionError, ResolvedAssertionPayload, ACVM};
 use bn254_blackbox_solver::Bn254BlackBoxSolver;
+// beta.5 ACVM for executing beta.5 Brillig bytecode
+use acvm_beta5::{AcirField as AcirFieldBeta5, FieldElement as FieldElementBeta5};
+use bn254_blackbox_solver_beta5::Bn254BlackBoxSolver as Bn254BlackBoxSolverBeta5;
 use noir_acir::{AbiParameter, AbiType, Artifact, ArtifactError};
 use serde::Deserialize;
 use serde_json::Value;
@@ -232,27 +235,33 @@ pub fn generate_witness_with_options(
         validate_pedantic_constant_checks(artifact)?;
     }
 
-    let solver = Bn254BlackBoxSolver;
+    let witness_map = if let Some(beta5_program) = &artifact.beta5_program {
+        solve_witness_beta5(&initial_witness, beta5_program, options)?
+    } else {
+        let solver = Bn254BlackBoxSolver;
+        let circuit = artifact.main_circuit();
+        let mut acvm = ACVM::new(
+            &solver,
+            &circuit.opcodes,
+            initial_witness,
+            &artifact.program.unconstrained_functions,
+            &circuit.assert_messages,
+        );
+
+        match acvm.solve() {
+            ACVMStatus::Solved => {}
+            ACVMStatus::Failure(err) => {
+                return Err(WitnessError::SolverFailed(format_solver_error(&err)));
+            }
+            other => {
+                return Err(WitnessError::UnsupportedAcvmStatus(other.to_string()));
+            }
+        }
+
+        acvm.finalize()
+    };
+
     let circuit = artifact.main_circuit();
-    let mut acvm = ACVM::new(
-        &solver,
-        &circuit.opcodes,
-        initial_witness,
-        &artifact.program.unconstrained_functions,
-        &circuit.assert_messages,
-    );
-
-    match acvm.solve() {
-        ACVMStatus::Solved => {}
-        ACVMStatus::Failure(err) => {
-            return Err(WitnessError::SolverFailed(format_solver_error(&err)));
-        }
-        other => {
-            return Err(WitnessError::UnsupportedAcvmStatus(other.to_string()));
-        }
-    }
-
-    let witness_map = acvm.finalize();
     if options.pedantic_solving {
         validate_pedantic_dynamic_checks(circuit, &witness_map)?;
     }
@@ -262,6 +271,61 @@ pub fn generate_witness_with_options(
         witness_map,
         witness_vector,
     })
+}
+
+fn solve_witness_beta5(
+    initial_witness: &WitnessMap<FieldElement>,
+    beta5_program: &acvm_beta5::acir::circuit::Program<FieldElementBeta5>,
+    options: WitnessSolveOptions,
+) -> Result<WitnessMap<FieldElement>, WitnessError> {
+    use acvm_beta5::pwg::{ACVMStatus as ACVMStatusBeta5, ACVM as ACVMBeta5};
+
+    let circuit = &beta5_program.functions[0];
+    let initial_witness_beta5: acvm_beta5::acir::native_types::WitnessMap<FieldElementBeta5> = {
+        let btree: BTreeMap<acvm_beta5::acir::native_types::Witness, FieldElementBeta5> =
+            initial_witness
+                .clone()
+                .into_iter()
+                .map(|(witness, value)| {
+                    (
+                        acvm_beta5::acir::native_types::Witness(witness.witness_index()),
+                        FieldElementBeta5::from_be_bytes_reduce(&value.to_be_bytes()),
+                    )
+                })
+                .collect();
+        acvm_beta5::acir::native_types::WitnessMap::from(btree)
+    };
+
+    let solver = Bn254BlackBoxSolverBeta5(options.pedantic_solving);
+    let mut acvm = ACVMBeta5::new(
+        &solver,
+        &circuit.opcodes,
+        initial_witness_beta5,
+        &beta5_program.unconstrained_functions,
+        &circuit.assert_messages,
+    );
+
+    match acvm.solve() {
+        ACVMStatusBeta5::Solved => {}
+        ACVMStatusBeta5::Failure(err) => {
+            return Err(WitnessError::SolverFailed(format!("{err}; debug={err:?}")));
+        }
+        other => {
+            return Err(WitnessError::UnsupportedAcvmStatus(other.to_string()));
+        }
+    }
+
+    let beta5_witness_map = acvm.finalize();
+    let btree: BTreeMap<Witness, FieldElement> = beta5_witness_map
+        .into_iter()
+        .map(|(witness, value)| {
+            (
+                Witness(witness.witness_index()),
+                FieldElement::from_be_bytes_reduce(&value.to_be_bytes()),
+            )
+        })
+        .collect();
+    Ok(WitnessMap::from(btree))
 }
 
 fn format_solver_error(err: &OpcodeResolutionError<FieldElement>) -> String {

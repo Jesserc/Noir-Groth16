@@ -1,5 +1,9 @@
 # Noir Groth16 Backend
 
+> **This is a fork.** See [FORK-CHANGES.md](FORK-CHANGES.md) for what was
+> changed and why. Everything below this notice is the original upstream
+> README, unmodified.
+
 Noir-Groth16 is a Rust workspace that turns Noir artifacts into deterministic witness and R1CS outputs for Groth16 tooling.
 
 ```bash

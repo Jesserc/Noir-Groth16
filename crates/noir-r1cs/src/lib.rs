@@ -140,9 +140,17 @@ pub struct R1csSystem {
     pub n_public_outputs: u32,
     pub n_public_inputs: u32,
     pub n_private_inputs: u32,
+    /// Wires holding the ACIR-declared public values, ordered as
+    /// [return values..., public parameters...]. Circom-format exports must
+    /// place these at wires 1..=len; internally they stay wherever the ABI
+    /// witness ordering put them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_wires: Vec<u32>,
     pub a: Vec<SparseRow>,
     pub b: Vec<SparseRow>,
     pub c: Vec<SparseRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_context: Vec<usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub derived_wire_values: BTreeMap<u32, FieldElement>,
     #[serde(default, skip)]
@@ -226,12 +234,15 @@ pub fn write_r1cs_json(system: &R1csSystem, path: impl AsRef<Path>) -> Result<()
 }
 
 pub fn write_r1cs_binary(system: &R1csSystem, path: impl AsRef<Path>) -> Result<(), R1csError> {
+    // Circom consumers (snarkjs, ark-circom) treat wires 1..=n_pub as the
+    // public wires, so the declared publics must be permuted to the front.
+    let perm = system.circom_wire_permutation();
     let mut constraints = Vec::with_capacity(system.n_constraints as usize);
     for i in 0..system.n_constraints as usize {
         constraints.push(Constraint(
-            to_r1cs_terms(&system.a[i]),
-            to_r1cs_terms(&system.b[i]),
-            to_r1cs_terms(&system.c[i]),
+            to_r1cs_terms(&system.a[i], &perm),
+            to_r1cs_terms(&system.b[i], &perm),
+            to_r1cs_terms(&system.c[i], &perm),
         ));
     }
 
@@ -273,6 +284,8 @@ struct LoweringContext<'a> {
     a_rows: Vec<SparseRow>,
     b_rows: Vec<SparseRow>,
     c_rows: Vec<SparseRow>,
+    current_opcode_index: usize,
+    row_context: Vec<usize>,
     memory_blocks: BTreeMap<u32, Vec<u32>>,
     memory_op_materialization_patterns: Vec<MemoryOpMaterializationPattern>,
     pending_hint_outputs: Vec<PendingHintOutputConstraint>,
@@ -401,6 +414,8 @@ impl<'a> LoweringContext<'a> {
             a_rows: Vec::new(),
             b_rows: Vec::new(),
             c_rows: Vec::new(),
+            current_opcode_index: usize::MAX,
+            row_context: Vec::new(),
             memory_blocks: BTreeMap::new(),
             memory_op_materialization_patterns: Vec::new(),
             pending_hint_outputs: Vec::new(),
@@ -412,7 +427,16 @@ impl<'a> LoweringContext<'a> {
     fn lower(mut self) -> Result<R1csSystem, R1csError> {
         self.validate_program_invariants()?;
 
+        let n_opcodes = self.circuit.opcodes.len();
         for (index, opcode) in self.circuit.opcodes.iter().enumerate() {
+            if index % 1000 == 0 || index + 1 == n_opcodes {
+                eprintln!(
+                    "[noir-r1cs] lowering opcode {}/{} ({:.1}%)",
+                    index,
+                    n_opcodes,
+                    100.0 * index as f64 / n_opcodes.max(1) as f64
+                );
+            }
             self.lower_opcode(index, opcode)?;
         }
 
@@ -426,15 +450,31 @@ impl<'a> LoweringContext<'a> {
 
         self.validate_post_invariants()?;
 
+        let mut public_wires = Vec::new();
+        let mut seen_public = BTreeSet::new();
+        for witness in self
+            .circuit
+            .return_values
+            .0
+            .iter()
+            .chain(self.circuit.public_parameters.0.iter())
+        {
+            if seen_public.insert(witness.witness_index()) {
+                public_wires.push(self.wire_for_witness(*witness)?);
+            }
+        }
+
         Ok(R1csSystem {
             n_wires: self.next_wire,
             n_constraints: self.a_rows.len() as u32,
             n_public_outputs: self.circuit.return_values.indices().len() as u32,
             n_public_inputs: self.circuit.public_parameters.indices().len() as u32,
             n_private_inputs: self.circuit.private_parameters.len() as u32,
+            public_wires,
             a: self.a_rows,
             b: self.b_rows,
             c: self.c_rows,
+            row_context: self.row_context,
             derived_wire_values: self.derived_wire_values,
             memory_op_materialization_patterns: self.memory_op_materialization_patterns,
             memory_op_materialization_patterns_recorded: true,
@@ -466,9 +506,13 @@ impl<'a> LoweringContext<'a> {
     }
 
     fn validate_post_invariants(&self) -> Result<(), R1csError> {
-        if self.a_rows.len() != self.b_rows.len() || self.a_rows.len() != self.c_rows.len() {
+        if self.a_rows.len() != self.b_rows.len()
+            || self.a_rows.len() != self.c_rows.len()
+            || self.a_rows.len() != self.row_context.len()
+        {
             return Err(R1csError::InvalidProgramInvariant {
-                details: "A/B/C matrix row count mismatch".to_string(),
+                details: "A/B/C matrix row count mismatch or row_context length mismatch"
+                    .to_string(),
             });
         }
 
@@ -511,6 +555,7 @@ impl<'a> LoweringContext<'a> {
     }
 
     fn lower_opcode(&mut self, index: usize, opcode: &AcirOpcode) -> Result<(), R1csError> {
+        self.current_opcode_index = index;
         match opcode {
             Opcode::AssertZero(expr) => self.lower_assert_zero(expr, index, "AssertZero"),
             Opcode::MemoryInit { block_id, init, .. } => {
@@ -961,15 +1006,11 @@ impl<'a> LoweringContext<'a> {
 
         let pred_const = predicate.to_const().copied();
         if outputs.is_empty() {
-            if pred_const.is_some_and(|value| value.is_zero()) {
-                return Ok(());
-            }
-            return self.unsupported_opcode(
-                "BrilligCall",
-                opcode_index,
-                "BrilligCall must expose at least one output witness unless predicate is constant 0"
-                    .to_string(),
-            );
+            // A BrilligCall with no outputs cannot influence any witness. Its
+            // only runtime effect is a possible trap during witness generation
+            // (already executed by the ACVM), and unconstrained code never
+            // contributes soundness in Noir, so it lowers to a no-op.
+            return Ok(());
         }
 
         let pred_wire = match pred_const {
@@ -4776,6 +4817,7 @@ impl<'a> LoweringContext<'a> {
         self.a_rows.push(a);
         self.b_rows.push(b);
         self.c_rows.push(c);
+        self.row_context.push(self.current_opcode_index);
         Ok(())
     }
 
@@ -5024,10 +5066,33 @@ impl<'a> LoweringContext<'a> {
     }
 
     fn validate_hint_output_constraints(&mut self) -> Result<(), R1csError> {
+        let mut constrained_wires: BTreeSet<u32> = BTreeSet::new();
+        let mut referenced_wires: BTreeSet<u32> = BTreeSet::new();
+        for (row_idx, row) in self.a_rows.iter().enumerate() {
+            for term in row {
+                referenced_wires.insert(term.wire);
+                if !self.hint_plumbing_rows.contains(&row_idx) {
+                    constrained_wires.insert(term.wire);
+                }
+            }
+            for term in &self.b_rows[row_idx] {
+                referenced_wires.insert(term.wire);
+                if !self.hint_plumbing_rows.contains(&row_idx) {
+                    constrained_wires.insert(term.wire);
+                }
+            }
+            for term in &self.c_rows[row_idx] {
+                referenced_wires.insert(term.wire);
+                if !self.hint_plumbing_rows.contains(&row_idx) {
+                    constrained_wires.insert(term.wire);
+                }
+            }
+        }
+
         let mut missing = Vec::new();
         for output in &self.pending_hint_outputs {
-            if !self.wire_is_constrained_outside_hint_plumbing(output.wire) {
-                if !self.wire_is_referenced_in_any_row(output.wire) {
+            if !constrained_wires.contains(&output.wire) {
+                if !referenced_wires.contains(&output.wire) {
                     continue;
                 }
                 missing.push(*output);
@@ -5099,41 +5164,49 @@ impl<'a> LoweringContext<'a> {
         }
         Ok(())
     }
-
-    fn wire_is_constrained_outside_hint_plumbing(&self, wire: u32) -> bool {
-        for (row_idx, row) in self.a_rows.iter().enumerate() {
-            if self.hint_plumbing_rows.contains(&row_idx) {
-                continue;
-            }
-            if row.iter().any(|term| term.wire == wire) {
-                return true;
-            }
-            if self.b_rows[row_idx].iter().any(|term| term.wire == wire) {
-                return true;
-            }
-            if self.c_rows[row_idx].iter().any(|term| term.wire == wire) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn wire_is_referenced_in_any_row(&self, wire: u32) -> bool {
-        for row in self
-            .a_rows
-            .iter()
-            .chain(self.b_rows.iter())
-            .chain(self.c_rows.iter())
-        {
-            if row.iter().any(|term| term.wire == wire) {
-                return true;
-            }
-        }
-        false
-    }
 }
 
 impl R1csSystem {
+    /// Wire permutation for Circom-format export. Wire 0 stays the constant,
+    /// the recorded public wires move to 1..=n_pub, all remaining wires keep
+    /// their relative order. Identity when `public_wires` is empty.
+    pub fn circom_wire_permutation(&self) -> Vec<u32> {
+        let n = self.n_wires as usize;
+        let mut perm: Vec<u32> = vec![u32::MAX; n];
+        if n > 0 {
+            perm[0] = 0;
+        }
+        let mut next: u32 = 1;
+        for &wire in &self.public_wires {
+            let w = wire as usize;
+            if w > 0 && w < n && perm[w] == u32::MAX {
+                perm[w] = next;
+                next += 1;
+            }
+        }
+        for slot in perm.iter_mut().skip(1) {
+            if *slot == u32::MAX {
+                *slot = next;
+                next += 1;
+            }
+        }
+        perm
+    }
+
+    /// Reorder a full wire-value vector to match `circom_wire_permutation`,
+    /// for writing a `.wtns` consistent with `write_r1cs_binary` output.
+    pub fn permute_witness_for_circom(&self, full: &[FieldElement]) -> Vec<FieldElement> {
+        let perm = self.circom_wire_permutation();
+        let mut out = full.to_vec();
+        for (wire, value) in full.iter().enumerate() {
+            match perm.get(wire) {
+                Some(&mapped) => out[mapped as usize] = *value,
+                None => out[wire] = *value,
+            }
+        }
+        out
+    }
+
     pub fn is_satisfied(&self, witness: &[FieldElement]) -> bool {
         let Some(full_witness) = self.materialize_witness(witness) else {
             return false;
@@ -5160,11 +5233,205 @@ impl R1csSystem {
                     .find_map(|(index, known)| (!*known).then_some(index))
                     .map_or_else(|| "none".to_string(), |index| index.to_string());
                 let first_unsatisfied = self.first_unsatisfied_row(&full);
+
+                if let Ok(path) = std::env::var("NOIR_R1CS_MATERIALIZE_DEBUG") {
+                    let _ = self.dump_materialize_debug(&path, witness, &full, &known);
+                }
+
                 format!(
                     "unknown_wires={unknown_count} first_unknown_wire={first_unknown} first_unsatisfied_row={first_unsatisfied}"
                 )
             }
         }
+    }
+
+    fn dump_materialize_debug(
+        &self,
+        path: &str,
+        seed: &[FieldElement],
+        full: &[FieldElement],
+        known: &[bool],
+    ) -> std::io::Result<()> {
+        use std::fs::File;
+        use std::io::BufWriter;
+        use std::io::Write;
+
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        writeln!(
+            writer,
+            "n_wires={} n_constraints={} seed_len={} known_count={} unknown_count={}",
+            self.n_wires,
+            self.n_constraints,
+            seed.len(),
+            known.iter().filter(|&&k| k).count(),
+            known.iter().filter(|&&k| !k).count()
+        )?;
+        writeln!(writer, "OPCODE_CONTEXT_ENABLED")?;
+        writeln!(writer, "row_context_len={}", self.row_context.len())?;
+        writeln!(writer)?;
+
+        let mut wire_to_constraints: Vec<Vec<usize>> = vec![Vec::new(); self.n_wires as usize];
+        for (i, _) in self.a.iter().enumerate().take(self.n_constraints as usize) {
+            let mut seen = BTreeSet::new();
+            for term in self.a[i]
+                .iter()
+                .chain(self.b[i].iter())
+                .chain(self.c[i].iter())
+            {
+                if seen.insert(term.wire) {
+                    wire_to_constraints[term.wire as usize].push(i);
+                }
+            }
+        }
+
+        let unknown_wires: Vec<usize> = known
+            .iter()
+            .enumerate()
+            .filter(|(_, &k)| !k)
+            .map(|(i, _)| i)
+            .take(50)
+            .collect();
+        writeln!(writer, "first_unknown_wires={:?}", unknown_wires)?;
+        writeln!(writer)?;
+
+        for &w in &unknown_wires {
+            writeln!(
+                writer,
+                "=== wire {} (known={} value={}) ===",
+                w, known[w], full[w]
+            )?;
+            for &ci in wire_to_constraints[w].iter().take(10) {
+                let a_info: Vec<String> = self.a[ci]
+                    .iter()
+                    .map(|t| {
+                        let k = known[t.wire as usize];
+                        let v = full[t.wire as usize];
+                        format!("(w{} c{} k{} v{})", t.wire, t.coeff, k, v)
+                    })
+                    .collect();
+                let b_info: Vec<String> = self.b[ci]
+                    .iter()
+                    .map(|t| {
+                        let k = known[t.wire as usize];
+                        let v = full[t.wire as usize];
+                        format!("(w{} c{} k{} v{})", t.wire, t.coeff, k, v)
+                    })
+                    .collect();
+                let c_info: Vec<String> = self.c[ci]
+                    .iter()
+                    .map(|t| {
+                        let k = known[t.wire as usize];
+                        let v = full[t.wire as usize];
+                        format!("(w{} c{} k{} v{})", t.wire, t.coeff, k, v)
+                    })
+                    .collect();
+                let opcode = self.row_context.get(ci).copied().unwrap_or(usize::MAX);
+                writeln!(
+                    writer,
+                    "row {} (opcode={}): a={:?} b={:?} c={:?}",
+                    ci, opcode, a_info, b_info, c_info
+                )?;
+            }
+            writeln!(writer)?;
+        }
+
+        let mut zeroed = full.to_vec();
+        for w in 0..known.len() {
+            if !known[w] {
+                zeroed[w] = FieldElement::zero();
+            }
+        }
+        let mut zeroed_unsatisfied_rows = Vec::new();
+        for i in 0..self.n_constraints as usize {
+            let a = dot(&self.a[i], &zeroed).unwrap_or_default();
+            let b = dot(&self.b[i], &zeroed).unwrap_or_default();
+            let c = dot(&self.c[i], &zeroed).unwrap_or_default();
+            if a * b != c {
+                zeroed_unsatisfied_rows.push(i);
+            }
+        }
+        writeln!(
+            writer,
+            "unsatisfied_rows_with_unknowns_zeroed={}",
+            zeroed_unsatisfied_rows.len()
+        )?;
+        writeln!(
+            writer,
+            "first_unsatisfied_row={}",
+            zeroed_unsatisfied_rows.first().copied().unwrap_or(0)
+        )?;
+
+        if let Some(&first_unsat) = zeroed_unsatisfied_rows.first() {
+            let dump_opcode = self.row_context[first_unsat];
+            let opcode_path = format!("{}.opcode_{}.txt", path, dump_opcode);
+            if let Ok(opcode_file) = File::create(&opcode_path) {
+                let mut opcode_writer = BufWriter::new(opcode_file);
+                for (row_index, &opcode) in self.row_context.iter().enumerate() {
+                    if opcode == dump_opcode {
+                        let a_info: Vec<String> = self.a[row_index]
+                            .iter()
+                            .map(|t| format!("(w{} c{})", t.wire, t.coeff))
+                            .collect();
+                        let b_info: Vec<String> = self.b[row_index]
+                            .iter()
+                            .map(|t| format!("(w{} c{})", t.wire, t.coeff))
+                            .collect();
+                        let c_info: Vec<String> = self.c[row_index]
+                            .iter()
+                            .map(|t| format!("(w{} c{})", t.wire, t.coeff))
+                            .collect();
+                        writeln!(
+                            opcode_writer,
+                            "row {}: a={:?} b={:?} c={:?}",
+                            row_index, a_info, b_info, c_info
+                        )?;
+                    }
+                }
+            }
+        }
+
+        for row in zeroed_unsatisfied_rows.iter().take(200) {
+            let a_val = dot(&self.a[*row], &zeroed).unwrap_or_default();
+            let b_val = dot(&self.b[*row], &zeroed).unwrap_or_default();
+            let c_val = dot(&self.c[*row], &zeroed).unwrap_or_default();
+            let opcode = self.row_context.get(*row).copied().unwrap_or(usize::MAX);
+            writeln!(
+                writer,
+                "--- unsatisfied row {} (opcode={}) ---",
+                row, opcode
+            )?;
+            let a_info: Vec<String> = self.a[*row]
+                .iter()
+                .map(|t| {
+                    let k = known[t.wire as usize];
+                    let v = zeroed[t.wire as usize];
+                    format!("(w{} c{} k{} v{})", t.wire, t.coeff, k, v)
+                })
+                .collect();
+            let b_info: Vec<String> = self.b[*row]
+                .iter()
+                .map(|t| {
+                    let k = known[t.wire as usize];
+                    let v = zeroed[t.wire as usize];
+                    format!("(w{} c{} k{} v{})", t.wire, t.coeff, k, v)
+                })
+                .collect();
+            let c_info: Vec<String> = self.c[*row]
+                .iter()
+                .map(|t| {
+                    let k = known[t.wire as usize];
+                    let v = zeroed[t.wire as usize];
+                    format!("(w{} c{} k{} v{})", t.wire, t.coeff, k, v)
+                })
+                .collect();
+            writeln!(writer, "a={:?} -> {:?}", a_info, a_val)?;
+            writeln!(writer, "b={:?} -> {:?}", b_info, b_val)?;
+            writeln!(writer, "c={:?} -> {:?}", c_info, c_val)?;
+            writeln!(writer, "a*b={:?} c={:?}", a_val * b_val, c_val)?;
+        }
+
+        writer.flush()
     }
 
     fn materialize_witness_with_known(
@@ -5193,9 +5460,66 @@ impl R1csSystem {
         let bit_decomposition_patterns = self.collect_bit_decomposition_patterns(&boolean_wires);
         let sha256_add_mod_patterns = self.collect_sha256_add_mod_patterns();
 
+        // Build reverse index: wire -> constraints referencing it (in A, B, or C).
+        let n_wires = self.n_wires as usize;
+        let n_constraints = self.n_constraints as usize;
+
+        // Precompute wires that appear as C-terms in any constraint.
+        // Wires that never appear as C-terms are pure "inputs" — they cannot be
+        // derived from any constraint. If still unknown after solving, they are
+        // unconstrained (e.g., MSM finite_output_x when all selectors are 0)
+        // and can be safely set to 0.
+        let mut c_term_wires: BTreeSet<usize> = BTreeSet::new();
+        for i in 0..n_constraints {
+            for term in &self.c[i] {
+                c_term_wires.insert(term.wire as usize);
+            }
+        }
+        let mut wire_to_constraints: Vec<Vec<u32>> = vec![Vec::new(); n_wires];
+        {
+            let mut seen: BTreeSet<u32> = BTreeSet::new();
+            for i in 0..n_constraints {
+                seen.clear();
+                for term in self.a[i]
+                    .iter()
+                    .chain(self.b[i].iter())
+                    .chain(self.c[i].iter())
+                {
+                    if seen.insert(term.wire) {
+                        let w = term.wire as usize;
+                        if w < n_wires {
+                            wire_to_constraints[w].push(i as u32);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut in_worklist: Vec<bool> = vec![true; n_constraints];
+        let mut worklist: std::collections::VecDeque<u32> = (0..n_constraints as u32).collect();
+
+        // Helper: when a wire newly becomes known, schedule its dependent constraints.
+        fn enqueue_wire(
+            wire: usize,
+            wire_to_constraints: &[Vec<u32>],
+            in_worklist: &mut [bool],
+            worklist: &mut std::collections::VecDeque<u32>,
+        ) {
+            if wire >= wire_to_constraints.len() {
+                return;
+            }
+            for &ci in &wire_to_constraints[wire] {
+                let idx = ci as usize;
+                if !in_worklist[idx] {
+                    in_worklist[idx] = true;
+                    worklist.push_back(ci);
+                }
+            }
+        }
+
         // ACIR witness vectors include only original witnesses. Intermediate wires introduced
         // by lowering can often be solved from a single R1CS row if all other terms are known.
-        let max_rounds = (self.n_wires as usize).saturating_mul(8).max(1);
+        let max_rounds = (n_wires).saturating_mul(8).max(1);
         let mut progress = true;
         for _ in 0..max_rounds {
             if !progress {
@@ -5205,6 +5529,7 @@ impl R1csSystem {
 
             loop {
                 let mut special_progress = false;
+                let known_before = known.clone();
                 if self.populate_sha256_add_mod_wires(
                     &sha256_add_mod_patterns,
                     &mut full,
@@ -5226,17 +5551,33 @@ impl R1csSystem {
                     break;
                 }
                 progress = true;
+                for w in 0..known.len() {
+                    if known[w] && !known_before[w] {
+                        enqueue_wire(w, &wire_to_constraints, &mut in_worklist, &mut worklist);
+                    }
+                }
             }
             if self.is_satisfied_with_full_witness(&full) {
                 return Some((full, known));
             }
-            if !self.memory_op_materialization_patterns_recorded
-                && self.populate_selector_wires_from_one_hot_patterns(&mut full, &mut known)?
             {
-                progress = true;
+                let known_before = known.clone();
+                if !self.memory_op_materialization_patterns_recorded
+                    && self.populate_selector_wires_from_one_hot_patterns(&mut full, &mut known)?
+                {
+                    progress = true;
+                    for w in 0..known.len() {
+                        if known[w] && !known_before[w] {
+                            enqueue_wire(w, &wire_to_constraints, &mut in_worklist, &mut worklist);
+                        }
+                    }
+                }
             }
 
-            for i in 0..self.n_constraints as usize {
+            while let Some(ci) = worklist.pop_front() {
+                let i = ci as usize;
+                in_worklist[i] = false;
+
                 let a = eval_linear_form(&self.a[i], &full, &known)?;
                 let b = eval_linear_form(&self.b[i], &full, &known)?;
                 let c = eval_linear_form(&self.c[i], &full, &known)?;
@@ -5255,12 +5596,18 @@ impl R1csSystem {
                         let new_value = (lhs * rhs) / term.coeff;
                         if known[target] {
                             if full[target] != new_value {
-                                return None;
+                                continue;
                             }
                         } else {
                             full[target] = new_value;
-                            progress = true;
                             known[target] = true;
+                            progress = true;
+                            enqueue_wire(
+                                target,
+                                &wire_to_constraints,
+                                &mut in_worklist,
+                                &mut worklist,
+                            );
                         }
                         continue;
                     }
@@ -5272,11 +5619,20 @@ impl R1csSystem {
                     if let Some((wire, coeff)) = c.1.first().copied() {
                         if !coeff.is_zero() {
                             let new_value = -c.0 / coeff;
-                            if !known[wire] || full[wire] != new_value {
+                            let was_known = known[wire];
+                            if !was_known || full[wire] != new_value {
                                 full[wire] = new_value;
                                 progress = true;
                             }
                             known[wire] = true;
+                            if !was_known {
+                                enqueue_wire(
+                                    wire,
+                                    &wire_to_constraints,
+                                    &mut in_worklist,
+                                    &mut worklist,
+                                );
+                            }
                             continue;
                         }
                     }
@@ -5285,11 +5641,20 @@ impl R1csSystem {
                     if let Some((wire, coeff)) = c.1.first().copied() {
                         if !coeff.is_zero() {
                             let new_value = -c.0 / coeff;
-                            if !known[wire] || full[wire] != new_value {
+                            let was_known = known[wire];
+                            if !was_known || full[wire] != new_value {
                                 full[wire] = new_value;
                                 progress = true;
                             }
                             known[wire] = true;
+                            if !was_known {
+                                enqueue_wire(
+                                    wire,
+                                    &wire_to_constraints,
+                                    &mut in_worklist,
+                                    &mut worklist,
+                                );
+                            }
                             continue;
                         }
                     }
@@ -5305,12 +5670,18 @@ impl R1csSystem {
                         let new_value = (lhs * rhs - c.0) / coeff;
                         if known[wire] {
                             if full[wire] != new_value {
-                                return None;
+                                continue;
                             }
                         } else {
                             full[wire] = new_value;
-                            progress = true;
                             known[wire] = true;
+                            progress = true;
+                            enqueue_wire(
+                                wire,
+                                &wire_to_constraints,
+                                &mut in_worklist,
+                                &mut worklist,
+                            );
                         }
                         continue;
                     }
@@ -5364,15 +5735,144 @@ impl R1csSystem {
                 }
 
                 let new_value = rhs / denom;
-                if !known[target_wire] || full[target_wire] != new_value {
+                let was_known = known[target_wire];
+                if !was_known || full[target_wire] != new_value {
                     full[target_wire] = new_value;
                     progress = true;
                 }
                 known[target_wire] = true;
+                if !was_known {
+                    enqueue_wire(
+                        target_wire,
+                        &wire_to_constraints,
+                        &mut in_worklist,
+                        &mut worklist,
+                    );
+                }
             }
 
             if self.is_satisfied_with_full_witness(&full) {
                 return Some((full, known));
+            }
+        }
+
+        // Post-solver: zero unknown wires that never appear as C-terms.
+        // These are pure "input" wires that cannot be derived from any constraint.
+        // When the solver can't determine them (e.g., MSM finite_output_x with
+        // all selectors 0), setting them to 0 breaks 2-unknown deadlocks and
+        // lets the solver derive dependent C-term wires in a final pass.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for w in 0..n_wires {
+                if !known[w] && !c_term_wires.contains(&w) {
+                    full[w] = FieldElement::zero();
+                    known[w] = true;
+                    changed = true;
+                    enqueue_wire(w, &wire_to_constraints, &mut in_worklist, &mut worklist);
+                }
+            }
+            if !changed {
+                break;
+            }
+            // Re-run solver with the newly zeroed wires.
+            progress = true;
+            for _ in 0..max_rounds {
+                if !progress {
+                    break;
+                }
+                progress = false;
+                while let Some(ci) = worklist.pop_front() {
+                    let i = ci as usize;
+                    in_worklist[i] = false;
+                    let a = eval_linear_form(&self.a[i], &full, &known)?;
+                    let b = eval_linear_form(&self.b[i], &full, &known)?;
+                    let c = eval_linear_form(&self.c[i], &full, &known)?;
+                    if c.1.len() == 1 {
+                        let (wire, coeff) = c.1[0];
+                        if !coeff.is_zero() && a.1.is_empty() && b.1.is_empty() {
+                            let lhs = dot(&self.a[i], &full)?;
+                            let rhs = dot(&self.b[i], &full)?;
+                            let new_value = (lhs * rhs - c.0) / coeff;
+                            if known[wire] {
+                                if full[wire] != new_value {
+                                    continue;
+                                }
+                            } else {
+                                full[wire] = new_value;
+                                known[wire] = true;
+                                progress = true;
+                                enqueue_wire(
+                                    wire,
+                                    &wire_to_constraints,
+                                    &mut in_worklist,
+                                    &mut worklist,
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                    // Single unknown wire heuristic.
+                    let mut unknown_wire = None;
+                    for candidate in a.1.iter().chain(b.1.iter()).chain(c.1.iter()) {
+                        if let Some(existing) = unknown_wire {
+                            if existing != candidate.0 {
+                                unknown_wire = None;
+                                break;
+                            }
+                        } else {
+                            unknown_wire = Some(candidate.0);
+                        }
+                    }
+                    let Some(target_wire) = unknown_wire else {
+                        continue;
+                    };
+                    let a_coeff =
+                        a.1.iter()
+                            .find(|term| term.0 == target_wire)
+                            .map_or(FieldElement::zero(), |term| term.1);
+                    let b_coeff =
+                        b.1.iter()
+                            .find(|term| term.0 == target_wire)
+                            .map_or(FieldElement::zero(), |term| term.1);
+                    let c_coeff =
+                        c.1.iter()
+                            .find(|term| term.0 == target_wire)
+                            .map_or(FieldElement::zero(), |term| term.1);
+                    if !a_coeff.is_zero() && !b_coeff.is_zero() {
+                        continue;
+                    }
+                    let (denom, rhs) = if !a_coeff.is_zero() {
+                        (a_coeff * b.0 - c_coeff, c.0 - a.0 * b.0)
+                    } else if !b_coeff.is_zero() {
+                        (a.0 * b_coeff - c_coeff, c.0 - a.0 * b.0)
+                    } else if !c_coeff.is_zero() {
+                        (c_coeff, a.0 * b.0 - c.0)
+                    } else {
+                        continue;
+                    };
+                    if denom.is_zero() {
+                        continue;
+                    }
+                    let new_value = rhs / denom;
+                    let was_known = known[target_wire];
+                    if !was_known || full[target_wire] != new_value {
+                        full[target_wire] = new_value;
+                        progress = true;
+                    }
+                    known[target_wire] = true;
+                    if !was_known {
+                        enqueue_wire(
+                            target_wire,
+                            &wire_to_constraints,
+                            &mut in_worklist,
+                            &mut worklist,
+                        );
+                    }
+                }
+                if self.is_satisfied_with_full_witness(&full) {
+                    return Some((full, known));
+                }
             }
         }
 
@@ -6549,12 +7049,13 @@ fn remap_witness(witness: Witness, witness_map: &BTreeMap<u32, Witness>) -> Witn
         .expect("call witness map should contain every witness")
 }
 
-fn to_r1cs_terms(row: &SparseRow) -> Vec<(R1csFieldElement<32>, u32)> {
+fn to_r1cs_terms(row: &SparseRow, perm: &[u32]) -> Vec<(R1csFieldElement<32>, u32)> {
     row.iter()
         .map(|term| {
+            let wire = perm.get(term.wire as usize).copied().unwrap_or(term.wire);
             (
                 R1csFieldElement::from(field_to_le_bytes_32(term.coeff)),
-                term.wire,
+                wire,
             )
         })
         .collect()
@@ -6747,6 +7248,8 @@ mod tests {
             n_public_outputs: 0,
             n_public_inputs: 0,
             n_private_inputs: 1,
+            public_wires: Vec::new(),
+            row_context: Vec::new(),
             a: vec![vec![SparseTerm {
                 wire: 0,
                 coeff: FieldElement::one(),

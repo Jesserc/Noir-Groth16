@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use acir::{
-    circuit::{Circuit, Opcode, Program},
-    FieldElement,
+    circuit::{opcodes::FunctionInput, Circuit, Opcode, Program},
+    AcirField, FieldElement,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,9 @@ pub struct Artifact {
     pub abi: Abi,
     pub program: Program<FieldElement>,
     pub program_bytes: Vec<u8>,
+    /// The original beta.5 program, if the artifact was produced by nargo 1.0.0-beta.5.
+    /// Kept so that witness generation can use the matching beta.5 ACVM / Brillig VM.
+    pub beta5_program: Option<acir_beta5::circuit::Program<acir_beta5::FieldElement>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -127,7 +130,7 @@ struct AbiStructField {
 impl Artifact {
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
         let artifact: ArtifactFile = serde_json::from_slice(bytes)?;
-        let bytecode = deserialize_program_base64_compatible(&artifact.bytecode)?;
+        let (bytecode, beta5_program) = deserialize_program_base64_compatible(&artifact.bytecode)?;
         if bytecode.functions.is_empty() {
             return Err(ArtifactError::EmptyProgram);
         }
@@ -137,6 +140,7 @@ impl Artifact {
             abi: artifact.abi,
             program_bytes: Program::serialize_program(&bytecode),
             program: bytecode,
+            beta5_program,
         })
     }
 
@@ -216,13 +220,19 @@ impl Artifact {
 
 fn deserialize_program_base64_compatible(
     encoded_b64: &str,
-) -> Result<Program<FieldElement>, ArtifactError> {
+) -> Result<
+    (
+        Program<FieldElement>,
+        Option<acir_beta5::circuit::Program<acir_beta5::FieldElement>>,
+    ),
+    ArtifactError,
+> {
     let program_bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded_b64)
         .map_err(|err| ArtifactError::BytecodeDecode(err.to_string()))?;
 
     if let Ok(program) = Program::deserialize_program(&program_bytes) {
-        return Ok(program);
+        return Ok((program, None));
     }
 
     let legacy_program =
@@ -230,9 +240,22 @@ fn deserialize_program_base64_compatible(
             &program_bytes,
         )
         .ok();
+    let beta5_program = if legacy_program.is_none() {
+        acir_beta5::circuit::Program::<acir_beta5::FieldElement>::deserialize_program(
+            &program_bytes,
+        )
+        .ok()
+    } else {
+        None
+    };
     let mut value = if let Some(legacy_program) = legacy_program {
         serde_json::to_value(legacy_program)
             .map_err(|err| ArtifactError::BytecodeDecode(err.to_string()))?
+    } else if let Some(ref beta5_program) = beta5_program {
+        let mut value = serde_json::to_value(beta5_program)
+            .map_err(|err| ArtifactError::BytecodeDecode(err.to_string()))?;
+        upgrade_beta5_program_json(&mut value);
+        value
     } else {
         let legacy_046 = acir_046::circuit::Program::deserialize_program(&program_bytes)
             .map_err(|err| ArtifactError::BytecodeDecode(err.to_string()))?;
@@ -242,7 +265,23 @@ fn deserialize_program_base64_compatible(
         value
     };
     upgrade_legacy_program_json(&mut value)?;
-    serde_json::from_value(value).map_err(|err| ArtifactError::BytecodeDecode(err.to_string()))
+    if std::env::var("BETA5_PATH_DEBUG").is_ok() {
+        let de = value.clone();
+        let result: Result<Program<FieldElement>, _> = serde_path_to_error::deserialize(de);
+        if let Err(err) = &result {
+            return Err(ArtifactError::BytecodeDecode(format!(
+                "path `{}`: {}",
+                err.path(),
+                err
+            )));
+        }
+    }
+    if let Ok(path) = std::env::var("BETA5_DUMP_PROGRAM") {
+        let _ = std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap_or_default());
+    }
+    let program = serde_json::from_value(value)
+        .map_err(|err| ArtifactError::BytecodeDecode(err.to_string()))?;
+    Ok((program, beta5_program))
 }
 
 fn upgrade_legacy_program_json(value: &mut Value) -> Result<(), ArtifactError> {
@@ -282,6 +321,116 @@ fn upgrade_legacy_program_json(value: &mut Value) -> Result<(), ArtifactError> {
     }
 
     Ok(())
+}
+
+fn upgrade_beta5_program_json(value: &mut Value) {
+    // beta.5 -> beta.19 JSON normalization. The shared upgrade_legacy_program_json
+    // runs afterwards to add Brillig/Call predicates.
+    if std::env::var("DUMP_BETA5_JSON").is_ok() {
+        let _ = std::fs::write(
+            "/tmp/beta5_program.json",
+            serde_json::to_string_pretty(value).unwrap_or_default(),
+        );
+    }
+
+    let predicate_true =
+        serde_json::to_value(acir::native_types::Expression::<FieldElement>::one())
+            .unwrap_or(Value::Null);
+
+    let Some(functions) = value.get_mut("functions").and_then(Value::as_array_mut) else {
+        return;
+    };
+
+    for function in functions {
+        let Some(opcodes) = function.get_mut("opcodes").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for opcode in opcodes {
+            let Some(op_obj) = opcode.as_object_mut() else {
+                continue;
+            };
+            if let Some(bb) = op_obj
+                .get_mut("BlackBoxFuncCall")
+                .and_then(Value::as_object_mut)
+            {
+                upgrade_beta5_blackbox_call(bb, &predicate_true);
+            }
+        }
+    }
+
+    // beta.5 encodes FieldElement as a 64-char hex string; beta.19 expects a
+    // byte-array sequence. Reuse the 0.46 normalizer for the whole program.
+    normalize_046_field_hex_strings(value);
+}
+
+fn upgrade_beta5_blackbox_call(call: &mut serde_json::Map<String, Value>, _predicate_true: &Value) {
+    // beta.19 added a `predicate` field to the curve black boxes; beta.5 lacks it.
+    // In beta.19 the predicate is a FunctionInput, not an Expression, so we use
+    // a constant 1 (always-true) FunctionInput.
+    let fn_input_true =
+        serde_json::to_value(FunctionInput::Constant(FieldElement::one())).unwrap_or(Value::Null);
+    for op in ["MultiScalarMul", "EmbeddedCurveAdd"] {
+        if let Some(inner) = call.get_mut(op).and_then(Value::as_object_mut) {
+            inner
+                .entry("predicate".to_string())
+                .or_insert_with(|| fn_input_true.clone());
+        }
+    }
+
+    // beta.5 AND/XOR/RANGE wrap operands in a FunctionInput struct
+    // `{ input: ConstantOrWitnessEnum, num_bits }`. beta.19 hoists `num_bits`
+    // to the opcode level and stores the bare enum under the operand key.
+    for (op, fields) in [
+        ("AND", &["lhs", "rhs"][..]),
+        ("XOR", &["lhs", "rhs"][..]),
+        ("RANGE", &["input"][..]),
+    ] {
+        if let Some(inner) = call.get_mut(op).and_then(Value::as_object_mut) {
+            let mut num_bits = None;
+            for field in fields {
+                if let Some(fi) = inner.get(*field).and_then(Value::as_object).cloned() {
+                    if num_bits.is_none() {
+                        num_bits = fi.get("num_bits").cloned();
+                    }
+                    if let Some(bare) = fi.get("input").cloned() {
+                        inner.insert((*field).to_string(), bare);
+                    }
+                }
+            }
+            if let Some(num_bits) = num_bits {
+                inner.insert("num_bits".to_string(), num_bits);
+            }
+            return;
+        }
+    }
+
+    // All other black boxes (Sha256Compression, MultiScalarMul, ...) keep their
+    // FunctionInput operands but beta.19 expects the bare ConstantOrWitnessEnum,
+    // so drop the `{ input, num_bits }` wrapper everywhere it appears.
+    for value in call.values_mut() {
+        convert_beta5_function_input_deep(value);
+    }
+}
+
+fn convert_beta5_function_input_deep(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                convert_beta5_function_input_deep(item);
+            }
+        }
+        Value::Object(map) => {
+            if map.len() == 2 && map.contains_key("input") && map.contains_key("num_bits") {
+                let inner = map.get("input").cloned().unwrap_or(Value::Null);
+                *value = inner;
+                return;
+            }
+            for item in map.values_mut() {
+                convert_beta5_function_input_deep(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn upgrade_046_program_json(value: &mut Value) {

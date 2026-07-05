@@ -8,6 +8,9 @@ license.workspace = true
 acir.workspace = true
 acvm.workspace = true
 bn254_blackbox_solver.workspace = true
+# beta.5 ACVM / blackbox solver for executing beta.5 Brillig bytecode
+acvm_beta5 = { git = "https://github.com/noir-lang/noir.git", tag = "v1.0.0-beta.5", package = "acvm" }
+bn254_blackbox_solver_beta5 = { git = "https://github.com/noir-lang/noir.git", tag = "v1.0.0-beta.5", package = "bn254_blackbox_solver" }
 hex = "0.4"
 lazy_static = "1.4"
 noir-acir = { path = "../noir-acir" }

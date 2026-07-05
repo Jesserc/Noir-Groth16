@@ -211,6 +211,9 @@ fn interop_cmd(
                 system.materialize_witness_failure_summary(&witness.witness_vector)
             )
         })?;
+    // Match the Circom wire ordering used by write_r1cs_binary (declared
+    // publics at wires 1..=n_pub), so the .wtns lines up with the .r1cs.
+    witness.witness_vector = system.permute_witness_for_circom(&witness.witness_vector);
 
     let r1cs_path = out_dir.join("circuit.r1cs");
     let wtns_path = out_dir.join("witness.wtns");
