@@ -11,6 +11,11 @@ tutorial projects:
 All changes are additive or bug fixes; nothing in the original pipeline for
 already-supported circuits is removed.
 
+> Unfamiliar with terms like ACIR, ACVM, witness materialization, or C-term
+> wires? [CONCEPTS.md](https://github.com/Jesserc/noir-zkemail-groth16-solana/blob/main/CONCEPTS.md)
+> in the zkemail project defines every term used below, in the order you
+> need it, then re-explains all four changes below in plain language.
+
 ## 1. `nargo 1.0.0-beta.5` compatibility
 
 Upstream only parses ACIR/Brillig bytecode from nargo `1.0.0-beta.19`,
